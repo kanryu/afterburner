@@ -281,6 +281,8 @@ struct TrainingConfig {
     gpu_index: Option<usize>,
     weighting_scheme: Option<String>,
     max_grad_norm: Option<f32>,
+    llm_adapter_max_grad_norm: Option<f32>,
+    gradient_accumulation_steps: Option<usize>,
     checkpoint_every: Option<usize>,
     checkpoint_prefix: Option<String>,
     model_cache_dir: Option<String>,
@@ -559,6 +561,8 @@ fn run() {
     let mut lr_min = None::<f64>;
     // Kohya_ss's reference Anima configuration uses max_grad_norm=1.
     let mut max_grad_norm = 1.0_f32;
+    let mut llm_adapter_max_grad_norm = None::<f32>;
+    let mut gradient_accumulation_steps = 1usize;
     // Match kohya_ss's Anima reference configuration. Runs that need a
     // different stochastic sequence can still override this with --seed.
     let mut seed = 0_u64;
@@ -611,6 +615,8 @@ fn run() {
     let mut explicit_gpu_index = false;
     let mut explicit_weighting_scheme = false;
     let mut explicit_max_grad_norm = false;
+    let mut explicit_llm_adapter_max_grad_norm = false;
+    let mut explicit_gradient_accumulation_steps = false;
     let mut explicit_checkpoint_every = false;
     let mut explicit_checkpoint_prefix = false;
     let mut output_cache = None;
@@ -721,6 +727,20 @@ fn run() {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0.0);
             explicit_max_grad_norm = true;
+        } else if argument == "--llm-adapter-max-grad-norm" {
+            llm_adapter_max_grad_norm = Some(args
+                .next()
+                .expect("--llm-adapter-max-grad-norm requires a value")
+                .parse()
+                .expect("invalid --llm-adapter-max-grad-norm"));
+            explicit_llm_adapter_max_grad_norm = true;
+        } else if argument == "--gradient-accumulation-steps" {
+            gradient_accumulation_steps = args
+                .next()
+                .expect("--gradient-accumulation-steps requires a value")
+                .parse()
+                .expect("invalid --gradient-accumulation-steps");
+            explicit_gradient_accumulation_steps = true;
         } else if argument == "--seed" {
             seed = args
                 .next()
@@ -973,6 +993,14 @@ fn run() {
         if !explicit_max_grad_norm {
             if let Some(value) = config.max_grad_norm {
                 max_grad_norm = value;
+            }
+        }
+        if !explicit_llm_adapter_max_grad_norm {
+            llm_adapter_max_grad_norm = config.llm_adapter_max_grad_norm;
+        }
+        if !explicit_gradient_accumulation_steps {
+            if let Some(value) = config.gradient_accumulation_steps {
+                gradient_accumulation_steps = value;
             }
         }
         if !explicit_checkpoint_every {
@@ -1385,7 +1413,10 @@ fn run() {
         // to an optional smoke-test cap.  kohya_ss computes its cosine/warmup
         // schedule from the planned max_train_steps and may save an early
         // checkpoint before that horizon is reached.
-        let scheduler_total_steps = full_optimization_steps;
+        let accumulation_for_schedule = gradient_accumulation_steps.max(1);
+        let scheduler_total_steps = full_optimization_steps
+            .saturating_add(accumulation_for_schedule - 1)
+            / accumulation_for_schedule;
         if scheduler_total_steps != optimization_steps {
             eprintln!(
                 "scheduler_total_steps={scheduler_total_steps} (optimization_step_limit={optimization_steps})"
@@ -1396,6 +1427,8 @@ fn run() {
         lora.alpha = lora_alpha;
         lora.include_llm_adapter = lora_llm_adapter;
         lora.max_grad_norm = max_grad_norm;
+        lora.llm_adapter_max_grad_norm = llm_adapter_max_grad_norm;
+        lora.gradient_accumulation_steps = gradient_accumulation_steps.max(1);
         lora.validate().expect("invalid LoRA configuration");
         let output_dtype = match lora_dtype.as_str() {
             "f32" | "float32" => afterburner::LoraOutputDtype::F32,
@@ -1658,7 +1691,7 @@ fn run() {
             // kohya_ss uses `logit_normal` for timestep/sigma sampling. It
             // does not apply an additional per-sample loss weight for this
             // setting; the Sigma sampler is selected in the training loop.
-            "logit_normal" => afterburner::LossWeighting::None,
+            "logit_normal" | "logit-normal" => afterburner::LossWeighting::LogitNormal,
             "sigma_sqrt" => afterburner::LossWeighting::SigmaSqrt,
             "cosmap" => afterburner::LossWeighting::Cosmap,
             value => {
@@ -1675,13 +1708,17 @@ fn run() {
                 mean: 0.0,
                 std: sigmoid_scale,
             },
+            "logit_normal" | "logit-normal" => afterburner::TimestepSampling::LogitNormal {
+                mean: 0.0,
+                std: sigmoid_scale,
+            },
             "uniform" => afterburner::TimestepSampling::Uniform,
             "sigma" => afterburner::TimestepSampling::Sigma {
                 mean: 0.0,
                 std: sigmoid_scale,
             },
             value => {
-                eprintln!("unsupported --timestep-sampling: {value} (expected sigmoid, uniform, or sigma)");
+                eprintln!("unsupported --timestep-sampling: {value} (expected sigmoid, logit_normal, uniform, or sigma)");
                 std::process::exit(2);
             }
         };
@@ -1941,6 +1978,8 @@ fn run() {
         println!("output_dtype={lora_dtype}");
         println!("lora_llm_adapter={lora_llm_adapter}");
         println!("max_grad_norm={max_grad_norm}");
+        println!("llm_adapter_max_grad_norm={llm_adapter_max_grad_norm:?}");
+        println!("gradient_accumulation_steps={}", lora.gradient_accumulation_steps);
         println!("last_loss={:?}", report.last_loss);
         println!("lora_factor_tensors={factor_count}");
         println!("lora_path={output_lora}");

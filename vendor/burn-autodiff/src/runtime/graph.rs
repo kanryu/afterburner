@@ -98,13 +98,52 @@ pub(crate) fn cleanup_dead_nodes() {
         let Some(locator) = state.as_ref() else {
             return;
         };
-        locator.graphs.values().cloned().collect()
+        let mut seen = HashSet::new();
+        locator
+            .graphs
+            .values()
+            .filter(|graph| seen.insert(graph.origin))
+            .cloned()
+            .collect()
     };
+
+    let mut empty_origins = HashSet::new();
     for graph in graphs {
         let mut graph_state = graph.state.lock().unwrap();
         graph_state.server.sweep_dead_nodes();
+        if graph_state.server.is_empty() {
+            empty_origins.insert(graph.origin);
+        }
     }
-    prune_empty_graphs_global();
+
+    let mut state = STATE.lock();
+    let Some(locator) = state.as_mut() else {
+        return;
+    };
+    locator
+        .graphs
+        .retain(|_, graph| !empty_origins.contains(&graph.origin));
+    locator
+        .keys
+        .retain(|origin, _| !empty_origins.contains(origin));
+    locator
+        .untracked_nodes
+        .retain(|node| locator.graphs.contains_key(node));
+
+    let live_origins = locator.keys.keys().copied().collect::<HashSet<_>>();
+    locator
+        .graphs
+        .retain(|_, graph| live_origins.contains(&graph.origin));
+
+    if std::env::var_os("AFTERBURNER_DEBUG_GRAPH_CLEANUP").is_some() {
+        eprintln!(
+            "[graph-cleanup] after_cleanup graphs={} keys={} untracked={} pruned={}",
+            locator.graphs.len(),
+            locator.keys.len(),
+            locator.untracked_nodes.len(),
+            empty_origins.len(),
+        );
+    }
 }
 
 impl GraphMutexClient {
@@ -300,31 +339,6 @@ impl<'a> NodeCleaner for GraphCleaner<'a> {
 }
 
 impl GraphLocator {
-    fn prune_empty_graphs(&mut self) {
-        let mut empty_origins = HashSet::new();
-        for graph in self.graphs.values() {
-            let origin = graph.origin;
-            if empty_origins.contains(&origin) {
-                continue;
-            }
-            let state = graph.state.lock().unwrap();
-            if state.server.is_empty() {
-                empty_origins.insert(origin);
-            }
-        }
-
-        if empty_origins.is_empty() {
-            return;
-        }
-
-        self.graphs
-            .retain(|_, graph| !empty_origins.contains(&graph.origin));
-        self.keys
-            .retain(|origin, _| !empty_origins.contains(origin));
-        self.untracked_nodes
-            .retain(|node| !empty_origins.contains(node));
-    }
-
     /// Selects a single graph for the given [NodeId], considering parent dependencies.
     ///
     /// If multiple graphs are found, they are merged into a single one.

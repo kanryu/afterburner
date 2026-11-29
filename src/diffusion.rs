@@ -24,6 +24,34 @@ pub enum LossWeighting {
     None,
     SigmaSqrt,
     Cosmap,
+    LogitNormal,
+}
+
+impl LossWeighting {
+    /// Computes the per-sample loss weight used by the selected training
+    /// weighting scheme. The logit-normal form matches kohya_ss's
+    /// logit-normal density in sigma space for mean=0 and std=1.
+    pub fn weight_for_sigma(self, sigma: Option<f32>) -> f32 {
+        match self {
+            Self::None => 1.0,
+            Self::SigmaSqrt => sigma.map(|value| value.max(1e-6).powi(-2)).unwrap_or(1.0),
+            Self::Cosmap => sigma
+                .map(|value| {
+                    let denominator = 1.0 - 2.0 * value + 2.0 * value * value;
+                    2.0 / (std::f32::consts::PI * denominator.max(1e-6))
+                })
+                .unwrap_or(1.0),
+            Self::LogitNormal => sigma
+                .map(|value| {
+                    let clamped = value.clamp(1e-6, 1.0 - 1e-6);
+                    let logit = (clamped / (1.0 - clamped)).ln();
+                    let inv_sqrt_2pi = 1.0 / (2.0 * std::f32::consts::PI).sqrt();
+                    let density = inv_sqrt_2pi * (-0.5 * logit * logit).exp();
+                    density / (clamped * (1.0 - clamped))
+                })
+                .unwrap_or(1.0),
+        }
+    }
 }
 
 /// Timestep distributions used by flow-matching training.
@@ -667,6 +695,16 @@ mod tests {
             )
             .unwrap();
         assert!((sigma - 0.5407264).abs() < 1e-5, "sigma={sigma}");
+    }
+
+    #[test]
+    fn logit_normal_loss_weighting_matches_analytical_density() {
+        let mid = LossWeighting::LogitNormal.weight_for_sigma(Some(0.5));
+        let expected_mid = (1.0 / (2.0 * std::f32::consts::PI).sqrt()) / 0.25;
+        assert!((mid - expected_mid).abs() < 1e-6, "mid={mid}");
+
+        let edge = LossWeighting::LogitNormal.weight_for_sigma(Some(0.1));
+        assert!(edge.is_finite() && edge > 0.0 && edge < mid);
     }
 
     #[test]

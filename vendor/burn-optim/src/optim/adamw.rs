@@ -192,7 +192,14 @@ impl AdaptiveMomentumW {
             (moment_1, moment_2, 1)
         };
 
-        let time_i32: i32 = time as i32;
+        // Diagnostic switch for isolating backend cache growth caused by
+        // step-dependent scalar bias-correction values. Keep the normal AdamW
+        // trajectory unchanged unless explicitly enabled for a benchmark.
+        let time_i32: i32 = if std::env::var_os("AFTERBURNER_ADAMW_FIXED_TIME").is_some() {
+            1
+        } else {
+            time as i32
+        };
 
         // Compute bias-corrected first and second moment estimates.
         let moment_1_corrected = moment_1

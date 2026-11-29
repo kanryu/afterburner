@@ -8,7 +8,7 @@ use burn::tensor::{
     ElementConversion, Int, Tensor, TensorData, TensorPrimitive,
     backend::AutodiffBackend,
 };
-use burn_optim::{GradientsParams, Optimizer};
+use burn_optim::{GradientsAccumulator, GradientsParams, Optimizer};
 
 use crate::{
     cache::InMemoryTrainingCache,
@@ -320,16 +320,7 @@ where
 }
 
 fn loss_weight_for_sigma(weighting: LossWeighting, sigma: Option<f32>) -> f32 {
-    match weighting {
-        LossWeighting::None => 1.0,
-        LossWeighting::SigmaSqrt => sigma.map(|value| value.max(1e-6).powi(-2)).unwrap_or(1.0),
-        LossWeighting::Cosmap => sigma
-            .map(|value| {
-                let denominator = 1.0 - 2.0 * value + 2.0 * value * value;
-                2.0 / (std::f32::consts::PI * denominator.max(1e-6))
-            })
-            .unwrap_or(1.0),
-    }
+    weighting.weight_for_sigma(sigma)
 }
 
 /// Computes the DIT loss with the weighting schemes used by kohya_ss Anima.
@@ -459,6 +450,9 @@ where
     let debug_phases = std::env::var_os("AFTERBURNER_DEBUG_TRAINING_PHASES").is_some();
     let compact_progress = std::env::var_os("AFTERBURNER_COMPACT_PROGRESS").is_some()
         || std::env::var_os("AFTERBURNER_TRACE").is_none();
+    let timing_detail = std::env::var_os("AFTERBURNER_TIMING_DETAIL").is_some();
+    let mut backward_sec = None;
+    let mut extract_clip_sec = None;
     if !compact_progress {
         eprintln!("[progress] phase=backward_begin");
     }
@@ -476,7 +470,10 @@ where
         // quantized many small LoRA updates away and made the adapter much
         // weaker than the reference trainer.  Attention and LoRA backward
         // now accumulate in F32, so the true loss must be propagated.
+        let backward_started = std::time::Instant::now();
         let mut all_gradients = loss.backward();
+        backward_sec = Some(backward_started.elapsed().as_secs_f64());
+        let extract_clip_started = std::time::Instant::now();
         if !compact_progress {
             eprintln!("[progress] phase=backward_complete");
         }
@@ -553,11 +550,25 @@ where
         } else {
             raw_gradients
         };
-        let gradients = if lora.max_grad_norm > 0.0 {
-            gradients.clip_by_global_norm::<B::InnerBackend>(lora.max_grad_norm)
-        } else {
-            gradients
-        };
+        let (dit_ids, llm_ids) = partitioned_lora_ids(&model, lora);
+        let dit_norm = gradients.l2_norm_for_ids::<B::InnerBackend>(&dit_ids);
+        let llm_norm = gradients.l2_norm_for_ids::<B::InnerBackend>(&llm_ids);
+        let mut gradients = gradients;
+        if lora.llm_adapter_max_grad_norm.is_some() && !llm_ids.is_empty() {
+            gradients.clip_by_global_norm_for_ids::<B::InnerBackend>(&dit_ids, lora.max_grad_norm);
+            gradients.clip_by_global_norm_for_ids::<B::InnerBackend>(
+                &llm_ids,
+                lora.llm_adapter_max_grad_norm.unwrap_or(0.0),
+            );
+        } else if lora.max_grad_norm > 0.0 {
+            gradients = gradients.clip_by_global_norm::<B::InnerBackend>(lora.max_grad_norm);
+        }
+        if std::env::var_os("AFTERBURNER_LOG_GRAD_NORMS").is_some() {
+            eprintln!(
+                "[grad-norm] dit={dit_norm:.6e} llm_adapter={llm_norm:.6e} global={:.6e}",
+                (dit_norm * dit_norm + llm_norm * llm_norm).sqrt()
+            );
+        }
         if std::env::var_os("AFTERBURNER_DEBUG_LORA_GRADIENT").is_some() {
             for block_index in [0_usize, 13, 26] {
                 let id = model.blocks[block_index]
@@ -646,6 +657,7 @@ where
         // it while Adam builds the next parameter/state tensors makes the old
         // graph overlap the new optimizer allocation peak.
         drop(all_gradients);
+        extract_clip_sec = Some(extract_clip_started.elapsed().as_secs_f64());
         gradients
     };
     if gradients.is_empty() {
@@ -659,7 +671,16 @@ where
     if debug_phases {
         eprintln!("[training-phase] optimizer_begin");
     }
+    let optimizer_started = std::time::Instant::now();
     let model = optimizer.step(learning_rate, model, gradients);
+    if timing_detail {
+        eprintln!(
+            "[timing-detail] backward={:.3}s extract_clip={:.3}s optimizer={:.3}s",
+            backward_sec.unwrap_or_default(),
+            extract_clip_sec.unwrap_or_default(),
+            optimizer_started.elapsed().as_secs_f64()
+        );
+    }
     if !compact_progress {
         eprintln!("[progress] phase=optimizer_complete");
     }
@@ -667,6 +688,31 @@ where
         eprintln!("[training-phase] optimizer_complete");
     }
     Ok(model)
+}
+
+/// Extract only the configured LoRA gradients.  This is intentionally
+/// separate from `optimizer_step_with_config` so callers can accumulate
+/// micro-step gradients without retaining the autodiff graph between steps.
+pub fn collect_lora_gradients<B, A>(
+    model: &AnimaDiT<B, A>,
+    loss: Tensor<B, 1>,
+    lora: &LoraConfig,
+) -> Result<GradientsParams, TrainingError>
+where
+    B: AutodiffBackend + MixedLossBackend + BlockCheckpointBackend,
+    A: AnimaAttentionLayer<B> + burn::module::AutodiffModule<B>,
+    A::InnerModule: burn::module::ModuleDisplay,
+{
+    let mut all_gradients = loss.backward();
+    let ids = trainable_lora_ids(model, lora);
+    let gradients = GradientsParams::from_params(&mut all_gradients, model, &ids);
+    drop(all_gradients);
+    if gradients.is_empty() {
+        return Err(TrainingError::Metrics(
+            "no LoRA gradients reached the optimizer".into(),
+        ));
+    }
+    Ok(gradients)
 }
 
 struct LoraIdCollector {
@@ -825,6 +871,49 @@ where
     };
     model.visit(&mut collector);
     collector.ids
+}
+
+fn partitioned_lora_ids<B, A>(
+    model: &AnimaDiT<B, A>,
+    lora: &LoraConfig,
+) -> (Vec<ParamId>, Vec<ParamId>)
+where
+    B: burn::tensor::backend::Backend,
+    A: AnimaAttentionLayer<B>,
+{
+    let mut dit_ids = Vec::new();
+    let mut llm_ids = Vec::new();
+    // Revisit with a path-aware collector so the same canonical IDs are
+    // partitioned without relying on ParamId allocation order.
+    struct PartitionCollector<'a> {
+        target_modules: &'a [String],
+        include_llm_adapter: bool,
+        path: Vec<String>,
+        dit_ids: &'a mut Vec<ParamId>,
+        llm_ids: &'a mut Vec<ParamId>,
+    }
+    impl<B: burn::tensor::backend::Backend> ModuleVisitor<B> for PartitionCollector<'_> {
+        fn enter_module(&mut self, name: &str, _: &str) { self.path.push(name.to_owned()); }
+        fn exit_module(&mut self, _: &str, _: &str) { self.path.pop(); }
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            let Some(module) = lora_module_name(&self.path, self.include_llm_adapter) else { return; };
+            if !self.target_modules.iter().any(|target| target == &module) { return; }
+            if self.path.first().map(String::as_str) == Some("llm_adapter") {
+                self.llm_ids.push(param.id);
+            } else {
+                self.dit_ids.push(param.id);
+            }
+        }
+    }
+    let mut partition = PartitionCollector {
+        target_modules: &lora.target_modules,
+        include_llm_adapter: lora.include_llm_adapter,
+        path: Vec::new(),
+        dit_ids: &mut dit_ids,
+        llm_ids: &mut llm_ids,
+    };
+    model.visit(&mut partition);
+    (dit_ids, llm_ids)
 }
 
 struct LoraGradientCollector {
@@ -1321,6 +1410,10 @@ where
         .and_then(|value| value.parse::<usize>().ok());
     let retain_memory_pools = std::env::var_os("AFTERBURNER_RETAIN_MEMORY_POOLS").is_some();
     let mut previous_param_ids = None::<Vec<ParamId>>;
+    let accumulation_steps = lora.gradient_accumulation_steps.max(1);
+    let mut gradient_accumulator =
+        GradientsAccumulator::<AnimaDiT<B, A>>::new();
+    let mut accumulated_micro_steps = 0usize;
     for step in 0..steps {
         let step_started = std::time::Instant::now();
         let sample = cache
@@ -1457,7 +1550,12 @@ where
         if std::env::var_os("AFTERBURNER_DEBUG_FORWARD").is_some() {
             logger.info("[debug] loss forward complete");
         }
-        let effective_learning_rate = learning_rate_policy.learning_rate(step);
+        let scheduler_step = if accumulation_steps == 1 {
+            step
+        } else {
+            step / accumulation_steps
+        };
+        let effective_learning_rate = learning_rate_policy.learning_rate(scheduler_step);
         if debug_param_ids {
             let ids = trainable_lora_ids(&model, &lora);
             let changed = previous_param_ids
@@ -1495,7 +1593,43 @@ where
             logger.info("[debug] backward and optimizer started");
         }
         let loss_handle = loss.clone();
-        model = optimizer_step_with_config(optimizer, model, loss, effective_learning_rate, &lora)?;
+        let should_update = accumulation_steps == 1
+            || (step + 1) % accumulation_steps == 0
+            || step + 1 == steps;
+        if accumulation_steps == 1 {
+            model = optimizer_step_with_config(optimizer, model, loss, effective_learning_rate, &lora)?;
+        } else {
+            let gradients = collect_lora_gradients(&model, loss, &lora)?;
+            gradient_accumulator.accumulate(&model, gradients);
+            accumulated_micro_steps += 1;
+            if should_update {
+                let count = accumulated_micro_steps;
+                let (dit_ids, llm_ids) = partitioned_lora_ids(&model, &lora);
+                let mut gradients = gradient_accumulator
+                    .grads()
+                    .scale::<B::InnerBackend>(1.0 / count as f32);
+                let dit_norm = gradients.l2_norm_for_ids::<B::InnerBackend>(&dit_ids);
+                let llm_norm = gradients.l2_norm_for_ids::<B::InnerBackend>(&llm_ids);
+                if lora.llm_adapter_max_grad_norm.is_some() && !llm_ids.is_empty() {
+                    gradients.clip_by_global_norm_for_ids::<B::InnerBackend>(&dit_ids, lora.max_grad_norm);
+                    gradients.clip_by_global_norm_for_ids::<B::InnerBackend>(
+                        &llm_ids,
+                        lora.llm_adapter_max_grad_norm.unwrap_or(0.0),
+                    );
+                } else if lora.max_grad_norm > 0.0 {
+                    gradients = gradients.clip_by_global_norm::<B::InnerBackend>(lora.max_grad_norm);
+                }
+                if std::env::var_os("AFTERBURNER_LOG_GRAD_NORMS").is_some() {
+                    logger.info(&format!(
+                        "[grad-norm] micro_steps={} dit={dit_norm:.6e} llm_adapter={llm_norm:.6e} global={:.6e}",
+                        count,
+                        (dit_norm * dit_norm + llm_norm * llm_norm).sqrt()
+                    ));
+                }
+                model = optimizer.step(effective_learning_rate, model, gradients);
+                accumulated_micro_steps = 0;
+            }
+        }
         let loss_value = loss_handle
             .to_data()
             .convert::<f32>()
@@ -1560,6 +1694,11 @@ where
         // mode, do not destroy the CUDA pages: they are the next step's
         // overwrite/reuse workspace, not a leak.
         drop(example);
+        // The metrics handle is a clone of the loss root.  Release it before
+        // sweeping the autodiff graph; otherwise the current root remains
+        // strongly referenced until the end of this loop iteration and the
+        // dead-node sweep is deferred into the next step.
+        drop(loss_handle);
         let cleanup_due = match memory_cleanup_every {
             Some(0) => step + 1 == steps,
             Some(every) => (step + 1) % every == 0 || step + 1 == steps,

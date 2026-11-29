@@ -164,6 +164,82 @@ impl GradientsParams {
         self
     }
 
+    /// Return the L2 norm of only the selected parameter gradients.
+    pub fn l2_norm_for_ids<B: Backend>(&self, ids: &[ParamId]) -> f32 {
+        let mut sum_squares = None;
+        for id in ids {
+            let Some(primitive) = self.container.get::<B>(id) else {
+                continue;
+            };
+            let value = match primitive {
+                TensorPrimitive::Float(value) => value,
+                TensorPrimitive::QFloat(value) => B::dequantize(value),
+            };
+            let value = B::float_cast(value, FloatDType::F32);
+            let local_sum = B::float_sum(B::float_mul(value.clone(), value));
+            sum_squares = Some(match sum_squares {
+                Some(total) => B::float_add(total, local_sum),
+                None => local_sum,
+            });
+        }
+        sum_squares
+            .map(|sum| {
+                Tensor::<B, 1>::from_primitive(TensorPrimitive::Float(sum))
+                    .sqrt()
+                    .into_data()
+                    .to_vec::<f32>()
+                    .ok()
+                    .and_then(|values| values.first().copied())
+                    .unwrap_or(0.0)
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Clip only the selected parameter gradients and return their pre-clip norm.
+    pub fn clip_by_global_norm_for_ids<B: Backend>(
+        &mut self,
+        ids: &[ParamId],
+        max_norm: f32,
+    ) -> f32 {
+        let norm = self.l2_norm_for_ids::<B>(ids);
+        if max_norm <= 0.0 || norm <= max_norm || norm == 0.0 {
+            return norm;
+        }
+        let scale = (max_norm / (norm + 1.0e-6)).elem();
+        for id in ids {
+            let Some(primitive) = self.container.remove::<B>(id) else {
+                continue;
+            };
+            let value = match primitive {
+                TensorPrimitive::Float(value) => value,
+                TensorPrimitive::QFloat(value) => B::dequantize(value),
+            };
+            self.container.register::<B>(
+                *id,
+                TensorPrimitive::Float(B::float_mul_scalar(value, scale)),
+            );
+        }
+        norm
+    }
+
+    /// Scale every registered gradient by a scalar (used for micro-batch means).
+    pub fn scale<B: Backend>(mut self, factor: f32) -> Self {
+        let ids = self.container.ids().into_iter().copied().collect::<Vec<_>>();
+        let factor = factor.elem();
+        for id in ids {
+            let Some(primitive) = self.container.remove::<B>(&id) else { continue; };
+            let value = match primitive {
+                TensorPrimitive::Float(value) => value,
+                TensorPrimitive::QFloat(value) => B::dequantize(value),
+            };
+            self.container.register::<B>(
+                id,
+                TensorPrimitive::Float(B::float_mul_scalar(value, factor)),
+            );
+        }
+        self
+    }
+
     /// Change the device of each tensor gradients registered for the given [module](AutodiffModule).
     pub fn to_device<B: AutodiffBackend, M: AutodiffModule<B>>(
         mut self,

@@ -25,6 +25,10 @@ pub struct LoraConfig {
     pub include_llm_adapter: bool,
     /// Global gradient-norm clipping threshold; non-positive disables clipping.
     pub max_grad_norm: f32,
+    /// Optional independent clipping threshold for the text-side adapter.
+    pub llm_adapter_max_grad_norm: Option<f32>,
+    /// Number of micro-batches accumulated before an optimizer update.
+    pub gradient_accumulation_steps: usize,
 }
 
 impl Default for LoraConfig {
@@ -40,6 +44,8 @@ impl Default for LoraConfig {
             train_bias: false,
             include_llm_adapter: false,
             max_grad_norm: 1.0,
+            llm_adapter_max_grad_norm: None,
+            gradient_accumulation_steps: 1,
         }
     }
 }
