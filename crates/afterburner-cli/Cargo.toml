@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 afterburner = { path = "../.." }
 burn = "0.19"
 burn-autodiff = "0.19"
-burn-cuda = { version = "0.19", optional = true }
+burn-cuda = { version = "0.19", default-features = false, features = ["std"], optional = true }
 cubecl-core = { version = "0.8.1", optional = true }
 cubecl-cuda = { version = "0.8.1", optional = true }
 burn-ndarray = "0.19"

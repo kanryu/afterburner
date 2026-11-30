@@ -671,14 +671,24 @@ where
     if debug_phases {
         eprintln!("[training-phase] optimizer_begin");
     }
+    let optimizer_device = model.input_projection.weight.val().device();
     let optimizer_started = std::time::Instant::now();
     let model = optimizer.step(learning_rate, model, gradients);
+    let opt_dispatch_sec = optimizer_started.elapsed().as_secs_f64();
+    let sync_started = std::time::Instant::now();
     if timing_detail {
+        B::sync(&optimizer_device);
+    }
+    let opt_sync_sec = sync_started.elapsed().as_secs_f64();
+    if timing_detail {
+        eprintln!(
+            "[timing-opt] dispatch={opt_dispatch_sec:.3}s sync={opt_sync_sec:.3}s"
+        );
         eprintln!(
             "[timing-detail] backward={:.3}s extract_clip={:.3}s optimizer={:.3}s",
             backward_sec.unwrap_or_default(),
             extract_clip_sec.unwrap_or_default(),
-            optimizer_started.elapsed().as_secs_f64()
+            opt_dispatch_sec + opt_sync_sec
         );
     }
     if !compact_progress {

@@ -33,12 +33,11 @@ burn-optim = "0.19"
 burn-train = "0.19"
 burn-dataset = "0.19"
 burn-store = "0.19"
-burn-cuda = { version = "0.19", optional = true }
+burn-cuda = { version = "0.19", default-features = false, features = ["std"], optional = true }
 burn-ndarray = "0.19"
 cubecl-core = { version = "0.8.1", optional = true }
 cubecl-cuda = { version = "0.8.1", optional = true }
 cubecl-runtime = { version = "0.8.1", optional = true }
-burn-fusion = "0.19"
 
 # Candle is retained initially as the migration source and numerical oracle.
 candle-core = "0.9"

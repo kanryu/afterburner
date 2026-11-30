@@ -28,7 +28,6 @@ dependencies = [
  "burn-core",
  "burn-cuda",
  "burn-dataset",
- "burn-fusion",
  "burn-ndarray",
  "burn-nn",
  "burn-optim",
